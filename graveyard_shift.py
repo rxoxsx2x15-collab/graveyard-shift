@@ -22,6 +22,7 @@ import re
 import signal
 import sys
 import time
+from collections import deque
 from pathlib import Path
 
 LIMIT_RES = tuple(re.compile(p, re.IGNORECASE) for p in (
@@ -35,6 +36,11 @@ LIMIT_RES = tuple(re.compile(p, re.IGNORECASE) for p in (
 RESET_RE = re.compile(r"resets?\s+(?:at\s+)?([0-9]{1,2}(?::[0-9]{2})?\s*(?:am|pm|AM|PM)|[0-9]{1,2}:[0-9]{2})", re.IGNORECASE)
 
 TAIL_LINES = 200
+
+# A real limit-stop notice is a single short line ("You've hit your 5-hour
+# limit · resets 9pm"). An assistant reply longer than this that happens to
+# mention limits is a conversation about limits, not a stop.
+LIMIT_STOP_MAX_TEXT = 300
 
 
 def claude_dir() -> Path:
@@ -104,15 +110,52 @@ def _assistant_has_text(entry) -> bool:
     return False
 
 
+def _entry_message_text(entry) -> str:
+    """The human-readable message text of an entry (no metadata)."""
+    if not isinstance(entry, dict):
+        return ""
+    msg = entry.get("message")
+    if not isinstance(msg, dict):
+        return ""
+    content = msg.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for block in content:
+            if isinstance(block, dict) and block.get("type") == "text":
+                parts.append(str(block.get("text", "")))
+            elif isinstance(block, str):
+                parts.append(block)
+        return "\n".join(parts)
+    return ""
+
+
+def _is_limit_stop(entry) -> bool:
+    """True when an entry looks like an actual usage-limit stop, as opposed
+    to a conversation merely talking about limits."""
+    if not isinstance(entry, dict):
+        return any(r.search(_entry_text(entry)) for r in LIMIT_RES)
+    if _is_human_user_entry(entry):
+        return False  # a user mentioning limits is not a stop
+    if not any(r.search(_entry_text(entry)) for r in LIMIT_RES):
+        return False
+    if entry.get("isApiErrorMessage"):
+        return True
+    if entry.get("type") == "assistant":
+        return len(_entry_message_text(entry)) <= LIMIT_STOP_MAX_TEXT
+    return True
+
+
 def read_tail_entries(path: Path):
     """Return (entries, problem). Reads the last TAIL_LINES lines."""
     try:
         with path.open("r", encoding="utf-8", errors="replace") as f:
-            lines = f.readlines()
+            lines = deque(f, maxlen=TAIL_LINES)  # bounded memory on huge transcripts
     except OSError as e:
         return None, f"cannot read transcript {path}: {e}"
     entries = []
-    for line in lines[-TAIL_LINES:]:
+    for line in lines:
         line = line.strip()
         if not line:
             continue
@@ -144,10 +187,9 @@ def check_session(cdir: Path, data: dict):
     last_limit_idx = -1
     last_limit_text = ""
     for i, entry in enumerate(entries):
-        text = _entry_text(entry)
-        if any(r.search(text) for r in LIMIT_RES):
+        if _is_limit_stop(entry):
             last_limit_idx = i
-            last_limit_text = text
+            last_limit_text = _entry_text(entry)
     if last_limit_idx < 0:
         return None, None  # no limit stop in the tail: not a zombie
 

@@ -115,6 +115,38 @@ class ZombieWatchTest(unittest.TestCase):
         self.assertTrue(problems)
         self.assertEqual(zw.main(["--check"]), 2)
 
+    # a conversation merely DISCUSSING limits is not a stop: a long assistant
+    # reply that mentions "usage limit" must not be flagged
+    def test_conversation_about_limits_not_detected(self):
+        long_reply = ("The usage limit is the cap on how much you can use Claude "
+                      "in a five-hour window. When you reach the usage limit, the "
+                      "session pauses until the window resets. People often ask "
+                      "whether the usage limit counts tokens or requests; it is "
+                      "a rolling window, and the usage limit resets on a schedule "
+                      "shown in your settings page. If you hit the usage limit "
+                      "often, spreading work out usually helps more than retrying.")
+        assert len(long_reply) > 300
+        self.add_session(os.getpid(), "s-chat", [user_entry("explain the usage limit"), assistant_entry(long_reply)])
+        zombies, problems = zw.scan(zw.claude_dir())
+        self.assertEqual(problems, [])
+        self.assertEqual(zombies, [])
+
+    # a user prompt mentioning limits is never itself a stop
+    def test_user_mentioning_limit_not_detected(self):
+        self.add_session(os.getpid(), "s-ask", [assistant_entry(), user_entry("did we hit the usage limit?")])
+        zombies, problems = zw.scan(zw.claude_dir())
+        self.assertEqual(problems, [])
+        self.assertEqual(zombies, [])
+
+    # an API-error entry counts as a stop even when its text is long
+    def test_api_error_entry_detected(self):
+        err = assistant_entry("Error: " + "You've hit your 5-hour limit · resets 9pm. " * 12)
+        err["isApiErrorMessage"] = True
+        self.add_session(os.getpid(), "s-err", [user_entry(), err])
+        zombies, problems = zw.scan(zw.claude_dir())
+        self.assertEqual(problems, [])
+        self.assertEqual(len(zombies), 1)
+
     # kill flow: only on explicit "y", and only via the replaceable terminate()
     def test_kill_only_with_yes(self):
         self.add_session(os.getpid(), "s-zombie", [user_entry(), LIMIT_ENTRY])
